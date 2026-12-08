@@ -1,0 +1,88 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "version": 1,
+  "metadata": {
+    "component": {
+      "type": "container",
+      "name": "payments-worker",
+      "version": "1.4.2"
+    }
+  },
+  "components": [
+    {
+      "type": "library",
+      "name": "lodash",
+      "version": "4.17.21",
+      "purl": "pkg:npm/lodash@4.17.21",
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "bf690311ee7b95e713ba568322e3533f2dd1cb880b189e99d4edef13592b81764daec43e2c54c61d5c558dc5cfb35ecb85b65519e74026ff17675b6f8f916f4a"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "request",
+      "version": "2.88.2",
+      "purl": "pkg:npm/request@2.88.2"
+    },
+    {
+      "type": "library",
+      "name": "sigstore",
+      "version": "3.0.0",
+      "purl": "pkg:npm/sigstore@3.0.0"
+    },
+    {
+      "type": "library",
+      "name": "cryptography",
+      "version": "38.0.2",
+      "purl": "pkg:pypi/cryptography@38.0.2"
+    },
+    {
+      "type": "library",
+      "name": "requests",
+      "version": "2.31.0",
+      "purl": "pkg:pypi/requests@2.31.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "000000000000000000000000000000000000000000000000000000000000dead"
+        }
+      ]
+    },
+    {
+      "type": "framework",
+      "name": "django",
+      "version": "3.2.25",
+      "purl": "pkg:pypi/django@3.2.25"
+    },
+    {
+      "type": "library",
+      "group": "golang.org/x",
+      "name": "net",
+      "version": "v0.23.0",
+      "purl": "pkg:golang/golang.org/x/net@v0.23.0"
+    },
+    {
+      "type": "library",
+      "group": "golang.org/x",
+      "name": "exp",
+      "version": "v0.0.0-20240112132812-db7319d0e0e3",
+      "purl": "pkg:golang/golang.org/x/exp@v0.0.0-20240112132812-db7319d0e0e3"
+    },
+    {
+      "type": "library",
+      "name": "libc6",
+      "version": "2.28-10+deb10u2",
+      "purl": "pkg:deb/debian/libc6@2.28-10+deb10u2?arch=amd64&distro=debian-10"
+    },
+    {
+      "type": "library",
+      "name": "openssl",
+      "version": "3.0.13-0ubuntu3.4",
+      "purl": "pkg:deb/ubuntu/openssl@3.0.13-0ubuntu3.4?arch=amd64&distro=ubuntu-24.04"
+    }
+  ]
+}
