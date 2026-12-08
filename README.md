@@ -1,40 +1,91 @@
 # bomhort-depintel-poc
 
+[![CI](https://github.com/Shivampal157/bomhort-depintel-poc/actions/workflows/ci.yml/badge.svg)](https://github.com/Shivampal157/bomhort-depintel-poc/actions/workflows/ci.yml)
+
 Standalone Go prototype for the **BOMHort: Dependency Intelligence** enrichment layer (OpenSSF Mentorship 2027).
 
-Because the target tracking issues in [`seebom-labs/BOMHort`](https://github.com/seebom-labs/BOMHort) carry the `mentorship-reserved` label, this prototype lives in a separate repository rather than as premature upstream pull requests. It validates the shared enrichment plumbing, upstream API contracts, air-gapped behavior, and data representations using **only the Go standard library** (zero external dependencies, matching BOMHort's dependency policy).
+Because the tracking issues in [`seebom-labs/BOMHort`](https://github.com/seebom-labs/BOMHort) carry the `mentorship-reserved` label, this prototype is maintained in a separate repository rather than submitted as premature upstream pull requests. It validates the shared caching and resilience plumbing, upstream API payloads, air-gapped mirror behavior, and ClickHouse-aligned data structures using **only the Go standard library** (zero external dependencies, matching BOMHort's 7-dependency budget).
 
-## Scope Mapped to BOMHort Issues
+---
 
-| BOMHort Issue | Signal / Plumbing | Prototype Package |
-|---|---|---|
-| `#481`, `#489` | Definite-answer-only TTL cache; HTTP 404 caches `not_published`, while 429/5xx, timeouts, and offline runs never poison the cache | `internal/cache`, `internal/ratelimit` |
-| `#509` | Latest stable upstream version and `UInt8` version distance (`0=current`, `1=patch`, `2=minor`, `3=major`, `255=unknown`) | `internal/semver`, `internal/registry` |
-| `#510` | Runtime, framework, and OS distro lifecycle (`supported`, `security-only`, `eol`, `unknown`, `not_evaluated`) via `endoflife.date` or local `file://` mirror | `internal/eol` |
-| `#529` | Publication timestamp, cooldown age check, `deprecated` / `yanked` detection, and build provenance (`none`, `attested`, `slsa`) via `deps.dev` `v3alpha/versionbatch` + registry metadata | `internal/registry` |
-| `#516` | CycloneDX `hashes[]` and SPDX `checksums[]` verification against upstream registry digests (`verified`, `mismatch`, `unverifiable`, `not_evaluated`) | `internal/registry`, `internal/sbom` |
+## Architecture & Single-Pass Enrichment Flow
+
+BOMHort's `cmd/parsing-worker` already queries ecosystem registries and `deps.dev` during license resolution. Rather than introducing a separate background crawler that doubles registry traffic, this prototype models a shared enrichment layer that extracts version lag, publication health, provenance, and checksum verification in the same lookup pass, while surfacing unreachable sources explicitly as `not_evaluated`.
+
+```mermaid
+flowchart LR
+    SBOM["CycloneDX / SPDX JSON"] --> Loader["internal/sbom\n(PURLs + declared hashes)"]
+    Loader --> Pipe["internal/enrich\n(deduplicated per PURL)"]
+
+    Pipe --> Cache["internal/cache + ratelimit\n(definite-only TTL cache,\ntoken bucket, 429/503 retry)"]
+
+    Cache -->|"POST /v3alpha/versionbatch\nGET /v3/systems/.../packages"| DepsDev["api.deps.dev\npublishedAt, SLSA/attestations,\nlatest stable version"]
+    Cache -->|"Single GET per version"| Reg["npm / PyPI / crates.io\ndeprecated & yanked status +\nSRI / hex artifact digests"]
+    Cache -->|"HTTPS or file:// mirror"| EOL["endoflife.date\nsupported | security-only | eol"]
+
+    DepsDev --> Report["ComponentReport\n(explicit not_evaluated on offline/5xx)"]
+    Reg --> Report
+    EOL --> Report
+```
+
+## Mapping to BOMHort Issues
+
+| BOMHort Issue | Capability | Prototype Package | Key Details Validated |
+|---|---|---|---|
+| `#481`, `#489` | Shared definite-only cache & rate limiting | [`internal/cache`](internal/cache/cache.go), [`internal/ratelimit`](internal/ratelimit/bucket.go) | HTTP `404` caches `not_published`; `429`/`5xx`, timeouts, and `--offline` never poison the cache |
+| `#509` | Outdated components & version distance | [`internal/semver`](internal/semver/distance.go), [`internal/registry`](internal/registry/depsdev.go) | `UInt8` encoding (`0=current`, `1=patch`, `2=minor`, `3=major`, `255=unknown`); ignores upstream pre-releases and refuses to guess Go pseudo-versions |
+| `#510` | Runtime, framework & OS distro EOL | [`internal/eol`](internal/eol/client.go), [`products.json`](internal/eol/products.json) | Handles `endoflife.date` polymorphic `bool \| YYYY-MM-DD` fields, OS `?distro=` qualifiers, and air-gapped `file://` mirrors |
+| `#529` | Publication status, cooldown & provenance | [`internal/registry/depsdev.go`](internal/registry/depsdev.go), [`packument.go`](internal/registry/packument.go) | Batch `publishedAt` + cooldown window check, `none \| attested \| slsa` provenance, and npm `deprecated` / PyPI & Cargo `yanked` reasons |
+| `#516` | SBOM checksum verification | [`internal/registry/packument.go`](internal/registry/packument.go), [`internal/sbom`](internal/sbom/loader.go) | Verifies CycloneDX `hashes[]` and SPDX `checksums[]` against registry digests (`verified \| mismatch \| unverifiable \| not_evaluated`), including SRI base64-to-hex decoding |
+
+## Repository Layout
+
+```text
+.
+├── cmd/depintel/main.go             # CLI entrypoint (-sbom, -format table|json, -offline, -eol-url, -cooldown-days)
+├── internal/
+│   ├── cache/                       # Definite-answer-only generic TTL cache (#481, #489)
+│   ├── ratelimit/                   # Stdlib token-bucket limiter with context cancellation
+│   ├── purl/                        # Zero-dependency Package URL parser (scoped npm, URL-encoding, qualifiers)
+│   ├── semver/                      # SemVer 2.0 comparison, latest-stable selection, UInt8 lag buckets (#509)
+│   ├── eol/                         # endoflife.date client, embedded products.json rules, file:// mirror reader (#510)
+│   ├── registry/                    # deps.dev batch/horizon client + npm/PyPI/Cargo packument & SRI verifier (#516, #529)
+│   ├── sbom/                        # CycloneDX (1.4-1.6, including nested components) & SPDX 2.3 JSON loader
+│   └── enrich/                      # Deduplicated pipeline coordinator & telemetry summary
+└── testdata/
+    ├── sample-sbom.cdx.json         # 10 real-world components exercising all signals against live upstream APIs
+    └── eol-mirror/                  # Local endoflife.date JSON snapshot for air-gapped execution
+```
+
+---
 
 ## Quick Start
 
-Requires Go 1.24+.
+Requires **Go 1.24+**. No external packages or API keys are needed.
 
 ```sh
-# Run unit tests (includes race detector, SRI decoding, 503 recovery, and air-gapped mirror tests)
+# 1. Run all unit tests with the race detector
 go test ./... -count=1 -race
 
-# Live enrichment against api.deps.dev, endoflife.date, registry.npmjs.org, and pypi.org
+# 2. Run live enrichment against api.deps.dev, endoflife.date, registry.npmjs.org, and pypi.org
 go run ./cmd/depintel -sbom testdata/sample-sbom.cdx.json
 
-# Air-gapped run using a local file:// EOL mirror; unreachable registries report not_evaluated
-go run ./cmd/depintel -sbom testdata/sample-sbom.cdx.json -offline -eol-url "file://$(pwd)/testdata/eol-mirror"
+# 3. Run in air-gapped mode with a local file:// EOL mirror
+go run ./cmd/depintel -sbom testdata/sample-sbom.cdx.json \
+  -offline \
+  -eol-url "file://$(pwd)/testdata/eol-mirror"
 
-# Structured JSON output
+# 4. Emit machine-readable JSON (mirrors proposed BOMHort API / ClickHouse fields)
 go run ./cmd/depintel -sbom testdata/sample-sbom.cdx.json -format json
 ```
 
-## Sample Output
+---
 
-### Live Mode
+## Verified Output
+
+### 1. Live Upstream Run
+
+Executed against `testdata/sample-sbom.cdx.json`, which contains real package coordinates, `lodash@4.17.21`'s genuine upstream SHA-512 digest, an intentionally altered SHA-256 on `requests@2.31.0`, a yanked PyPI release (`cryptography@38.0.2`), a deprecated npm package (`request@2.88.2`), a SLSA-attested release (`sigstore@3.0.0`), a Go pseudo-version, and two container OS packages (`debian-10` and `ubuntu-24.04`):
 
 ```text
 SBOM Format: CycloneDX 1.5 | Components: 10 | Mode: online
@@ -61,9 +112,9 @@ Summary:
   Enrichment I/O    : 9 deps.dev HTTP calls, 6 registry HTTP calls | cache 0 hits / 29 misses
 ```
 
-### Air-Gapped Mode (`-offline` with Local `file://` EOL Mirror)
+### 2. Air-Gapped Run (`-offline` + Local `file://` EOL Mirror)
 
-Unreachable external registries are surfaced explicitly as `not_evaluated` rather than counted as clean or current, while locally mirrored lifecycle feeds continue evaluating normally:
+When external registries cannot be reached, components are never silently counted as `current`, `ok`, or `verified`. Unreachable lookups report `not_evaluated (<reason>)`, while the local `file://` lifecycle mirror continues evaluating distro and framework EOL offline:
 
 ```text
 SBOM Format: CycloneDX 1.5 | Components: 10 | Mode: offline (air-gapped)
@@ -76,31 +127,96 @@ libc6             2.28-10+deb10u2         -       unknown                       
 openssl           3.0.13-0ubuntu3.4       -       unknown                       -              -              unverifiable   supported (ubuntu 24.04)
 ```
 
-## Implementation Notes & Upstream API Quirks Verified
+### 3. Structured JSON Excerpt (`-format json`)
 
-1. **Single-pass metadata extraction (`#509`, `#516`, `#529`):**
-   - `POST /v3alpha/versionbatch` on `api.deps.dev` resolves `publishedAt`, `isDefault`, `slsaProvenances[]`, and `attestations[]` for up to 5,000 `(system, name, version)` keys in one request.
-   - Registry packument calls (`registry.npmjs.org/<pkg>/<ver>`, `pypi.org/pypi/<pkg>/<ver>/json`, `crates.io/api/v1/crates/<pkg>/<ver>`) extract `deprecated` / `yanked` status and official artifact digests from the same response body. In BOMHort's `parsing-worker`, this folds directly into the existing license-resolver pass without adding extra registry round-trips.
-2. **SRI base64 vs. SBOM hex digests (`#516`):**
-   - npm's `dist.integrity` publishes W3C Subresource Integrity strings (`sha512-<base64>`), whereas CycloneDX `hashes[]` and SPDX `checksums[]` store hex strings. `registry.ParseSRIIntegrity` decodes SRI digests into canonical hex before comparing, avoiding false `unverifiable` results on SHA-512 npm components.
-3. **Polymorphic `endoflife.date` fields (`#510`):**
-   - `endoflife.date/api/<product>.json` encodes `eol`, `support`, and `lts` as either a boolean (`false` = still supported, `true` = ended) or an ISO date string (`"2024-04-01"`). `eol.FlexDate` and `eol.FlexLTS` handle both shapes without schema failures.
-   - Container SBOMs rarely include a standalone distro package; `internal/eol/products.json` supports extracting cycles from both component versions (`pkg:pypi/django@3.2.25` -> `django` `3.2`) and OS PURL qualifiers (`pkg:deb/debian/libc6@...?distro=debian-10` -> `debian` `10`).
-4. **Never guessing non-SemVer versions (`#509`):**
-   - Go module pseudo-versions (`v0.0.0-20240112132812-db7319d0e0e3`) and distro revisions (`2.28-10+deb10u2`) return `DistanceUnknown` (`255`). Upstream pre-releases are ignored when choosing the latest stable release so an RC tag never flags a current stable version as outdated.
-5. **Definite-only negative caching (`#481`, `#489`):**
-   - `cache.Store.StoreNegative` ignores empty negative reasons. Transient `429`/`503` responses are retried with bounded backoff and, if still failing, surface as `not_evaluated` so the next worker run or `cve-refresher` pass retries cleanly.
+```json
+{
+  "name": "lodash",
+  "version": "4.17.21",
+  "purl": "pkg:npm/lodash@4.17.21",
+  "latest_version": "4.18.1",
+  "version_distance": 2,
+  "version_distance_label": "minor",
+  "published_at": "2021-02-20T15:42:16Z",
+  "version_status": "ok",
+  "provenance": "none",
+  "integrity": "verified",
+  "integrity_detail": "sha512 matched upstream registry",
+  "eol": {
+    "eol_status": "unknown"
+  }
+}
+```
 
-## How This Maps into BOMHort
+---
 
-- **Shared cache & resilience (`backend/internal/license` / enrichment cache):** Extend `ResolverCache` so per-version registry payloads populate license, `version_status`, and `digests` in a single cached struct persisted alongside `registry_license_cache`.
-- **ClickHouse schema alignment:**
-  - Additive parallel arrays on `sbom_packages`:
-    - `package_latest_versions Array(String)` and `package_version_distance Array(UInt8)` (`0|1|2|3|255`)
-    - `package_published_at Array(Nullable(DateTime))`, `package_version_status Array(LowCardinality(String))`, `package_provenance Array(LowCardinality(String))`
-    - `package_hashes Array(String)` and `package_integrity Array(LowCardinality(String))`
-  - Lifecycle table `eol_cycles` (`ReplacingMergeTree(fetched_at)` keyed by `(product, cycle)`), refreshed daily by `cmd/cve-refresher` for products present in the fleet and joined at query time.
+## Real-World Upstream Quirks Surfaced During Testing
+
+Building and running the prototype against live upstream APIs highlighted five concrete details that directly affect the in-tree BOMHort implementation:
+
+1. **W3C Subresource Integrity (base64) vs. SBOM hex digests (`#516`):**
+   npm's `dist.integrity` field serves base64-encoded SRI strings (`sha512-<base64>`), whereas CycloneDX `hashes[]` and SPDX `checksums[]` record lowercase hex digests. `registry.ParseSRIIntegrity` decodes SRI tokens into hex before comparison; without this conversion, valid SHA-512 checksums on npm packages fail to match and fall back to `unverifiable`.
+2. **Polymorphic lifecycle fields in `endoflife.date` (`#510`):**
+   `https://endoflife.date/api/<product>.json` mixes booleans and date strings in `eol`, `support`, and `lts` (for example `"support": false` when active support is ongoing, `"support": true` when ended without an exact date, or `"eol": "2024-04-01"`). `eol.FlexDate` and `eol.FlexLTS` custom unmarshalers handle both representations cleanly.
+3. **Container OS EOL lives on PURL qualifiers, not standalone packages (`#510`):**
+   Syft and Trivy container SBOMs rarely emit a synthetic `debian` or `ubuntu` package; instead, OS packages carry `?distro=debian-10` or `?distro=ubuntu-24.04`. `internal/eol/products.json` supports `"source": "distro"` rules alongside `"source": "version"` rules so base-image OS EOL is detected directly from package PURL qualifiers.
+4. **File-level vs. release-level PyPI yanking (`#529`):**
+   PyPI's `/pypi/<pkg>/<version>/json` marks `info.yanked` at the release level, while individual wheels/sdists in `urls[]` also carry `yanked` and `yanked_reason`. Checking both `info.yanked` and an all-files-yanked fallback ensures yanked reasons are preserved consistently.
+5. **Go version prefix & pseudo-version handling (`#509`, `#529`):**
+   `deps.dev` expects Go module versions with a leading `v` (`v0.23.0`), while some CycloneDX generators strip it (`0.23.0`). `registry.ToDepsDevKey` restores the `v` prefix for `GO` lookups, and `semver.IsGoPseudo` classifies commit-based pseudo-versions (`v0.0.0-yyyymmddhhmmss-abcdef...`) as `255` (`unknown`) rather than comparing `0.0.0` against tagged releases.
+
+---
+
+## Proposed BOMHort Integration Blueprint
+
+### Responsibility Split Across Services
+
+- **`cmd/parsing-worker` (ingest time):**
+  - Piggybacks on the existing registry/deps.dev pass during license resolution so no duplicate packument requests are sent.
+  - Computes `package_hashes` and `package_integrity` once at ingest (published registry artifact digests are immutable).
+  - Evaluates initial `package_latest_versions`, `package_version_distance`, `package_published_at`, `package_version_status`, and `package_provenance`.
+  - Respects operator opt-outs: `SKIP_LATEST_VERSION_RESOLVE=true`, `SKIP_INTEGRITY_CHECK=true`, `SKIP_EOL=true`.
+- **`cmd/cve-refresher` (daily fleet pass):**
+  - Re-evaluates mutable signals (`latest_version`, `version_distance`, `version_status`) across distinct fleet PURLs in the same pass as daily OSV refreshes.
+  - Syncs `eol_cycles` from `EOL_FEED_URL` (default `https://endoflife.date`, or `file://` / internal HTTPS mirror) only for products actually present in `sbom_packages`.
+  - Skips re-verifying immutable artifact checksums.
+
+### Additive ClickHouse Schema Sketch
+
+```sql
+-- Additive parallel arrays on sbom_packages (aligned with package_versions / package_license_sources)
+ALTER TABLE sbom_packages
+    ADD COLUMN IF NOT EXISTS package_latest_versions  Array(String),
+    ADD COLUMN IF NOT EXISTS package_version_distance Array(UInt8),
+    ADD COLUMN IF NOT EXISTS package_published_at     Array(Nullable(DateTime)),
+    ADD COLUMN IF NOT EXISTS package_version_status   Array(LowCardinality(String)),
+    ADD COLUMN IF NOT EXISTS package_provenance       Array(LowCardinality(String)),
+    ADD COLUMN IF NOT EXISTS package_hashes           Array(String),
+    ADD COLUMN IF NOT EXISTS package_integrity        Array(LowCardinality(String));
+
+-- Product lifecycle table joined at query time (#510)
+CREATE TABLE IF NOT EXISTS eol_cycles (
+    product        LowCardinality(String),
+    cycle          String,
+    eol_date       Nullable(Date),
+    eol_ended      UInt8,
+    support_end    Nullable(Date),
+    support_ended  UInt8,
+    latest_version String,
+    lts            UInt8,
+    fetched_at     DateTime
+) ENGINE = ReplacingMergeTree(fetched_at)
+ORDER BY (product, cycle);
+```
+
+## Prototype Boundaries
+
+To keep this repository small and reviewable, the following items are intentionally left for the in-tree mentorship implementation:
+
+- **Persistence:** Cache entries live in memory (`internal/cache.Store[T]`) rather than ClickHouse's `registry_license_cache`.
+- **Additional registry backends:** npm, PyPI, Cargo, and `deps.dev` (covering Go, Maven, NuGet, npm, PyPI, Cargo) are wired up here; Maven Central `.sha1` sidecar fetches, NuGet registration `listed: false` checks, and `ClearlyDefined` (`#530`) belong in BOMHort's existing `internal/nuget`, `internal/clearlydefined`, and worker packages.
+- **API & UI surfaces:** Filter query parameters (`?outdated=major`, `?version_status=yanked`, `?integrity=mismatch`), `GET /api/v1/eol`, and Angular virtual-scroll badges will target BOMHort's `cmd/api-gateway` and `ui/`.
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE).
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
