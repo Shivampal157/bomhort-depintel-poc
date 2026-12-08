@@ -8,27 +8,140 @@ Because the tracking issues in [`seebom-labs/BOMHort`](https://github.com/seebom
 
 ---
 
-## Architecture & Single-Pass Enrichment Flow
+## 1. Architecture & Data-Flow Graphs
 
-BOMHort's `cmd/parsing-worker` already queries ecosystem registries and `deps.dev` during license resolution. Rather than introducing a separate background crawler that doubles registry traffic, this prototype models a shared enrichment layer that extracts version lag, publication health, provenance, and checksum verification in the same lookup pass, while surfacing unreachable sources explicitly as `not_evaluated`.
+### Grouped Pipeline Architecture
+
+BOMHort's `cmd/parsing-worker` already queries ecosystem registries and `deps.dev` during license resolution. Rather than introducing a separate crawler that multiplies registry traffic, this prototype models a shared enrichment layer that extracts version lag, publication health, provenance, and checksum verification in the same lookup pass, while surfacing unreachable sources explicitly as `not_evaluated`.
 
 ```mermaid
-flowchart LR
-    SBOM["CycloneDX / SPDX JSON"] --> Loader["internal/sbom\n(PURLs + declared hashes)"]
-    Loader --> Pipe["internal/enrich\n(deduplicated per PURL)"]
+flowchart TD
+    subgraph Input["1. SBOM Input Layer"]
+        CDX["CycloneDX 1.4-1.6 JSON (flat + nested)"]
+        SPDX["SPDX 2.3 JSON"]
+        Loader["internal/sbom: PURL + Declared Hash Extractor"]
+        CDX --> Loader
+        SPDX --> Loader
+    end
 
-    Pipe --> Cache["internal/cache + ratelimit\n(definite-only TTL cache,\ntoken bucket, 429/503 retry)"]
+    subgraph Plumbing["2. Shared Resilience & Cache Layer (#481, #489)"]
+        Dedup["internal/enrich: Deduplicator per (system, package, version)"]
+        Cache["internal/cache: Definite-Answer-Only TTL Cache"]
+        Limiter["internal/ratelimit: Token Bucket + 429/503 Backoff"]
+        Dedup --> Cache
+        Cache --> Limiter
+    end
 
-    Cache -->|"POST /v3alpha/versionbatch\nGET /v3/systems/.../packages"| DepsDev["api.deps.dev\npublishedAt, SLSA/attestations,\nlatest stable version"]
-    Cache -->|"Single GET per version"| Reg["npm / PyPI / crates.io\ndeprecated & yanked status +\nSRI / hex artifact digests"]
-    Cache -->|"HTTPS or file:// mirror"| EOL["endoflife.date\nsupported | security-only | eol"]
+    subgraph Sources["3. External & Mirrored Intelligence Sources"]
+        DepsDev["api.deps.dev (v3alpha/versionbatch + v3/packages)"]
+        Packument["npm / PyPI / crates.io (Single Packument GET)"]
+        EOLFeed["endoflife.date (HTTPS or Air-Gapped file:// Mirror)"]
+    end
 
-    DepsDev --> Report["ComponentReport\n(explicit not_evaluated on offline/5xx)"]
-    Reg --> Report
-    EOL --> Report
+    subgraph Signals["4. ClickHouse-Aligned Signals"]
+        S509["#509 Version Distance (UInt8: 0..3, 255=unknown)"]
+        S529["#529 Pub Status (deprecated/yanked) + Cooldown + SLSA"]
+        S516["#516 Integrity (verified | mismatch | unverifiable)"]
+        S510["#510 Lifecycle (supported | security-only | eol)"]
+        Guard["Explicit not_evaluated State on Offline / 5xx"]
+    end
+
+    Loader --> Dedup
+    Limiter -->|"1 batch POST <= 5000 versions"| DepsDev
+    Limiter -->|"Reused from license pass"| Packument
+    Limiter -->|"Per product JSON"| EOLFeed
+
+    DepsDev --> S509
+    DepsDev --> S529
+    Packument --> S529
+    Packument --> S516
+    EOLFeed --> S510
+    Cache -.->|"Transient failure / offline"| Guard
 ```
 
-## Mapping to BOMHort Issues
+### Definite-Only Cache & Failure State Machine (`#481`, `#489`)
+
+A transient registry outage or air-gapped network boundary must never write a permanent negative entry into `registry_license_cache`. Only `200 OK` and definitive `404 Not Found` outcomes enter the cache:
+
+```mermaid
+stateDiagram-v2
+    [*] --> CacheLookup
+    CacheLookup --> HitPositive: cached entry (Found = true)
+    CacheLookup --> HitNegative: cached 404 (not_published)
+    CacheLookup --> CheckOffline: cache miss or TTL expired
+
+    CheckOffline --> EmitNotEvaluated: --offline without local mirror
+    CheckOffline --> UpstreamRequest: online or file:// mirror
+
+    UpstreamRequest --> CachePositive: HTTP 200 OK
+    UpstreamRequest --> CacheNegative: HTTP 404 Not Found
+    UpstreamRequest --> BackoffRetry: HTTP 429 or 503
+    UpstreamRequest --> EmitNotEvaluated: timeout / 500 / decode error
+
+    BackoffRetry --> CachePositive: retry succeeded (200 OK)
+    BackoffRetry --> EmitNotEvaluated: retries exhausted (cache untouched)
+
+    CachePositive --> [*]
+    CacheNegative --> [*]
+    HitPositive --> [*]
+    HitNegative --> [*]
+    EmitNotEvaluated --> [*]
+```
+
+### Ingest Worker vs. Daily Refresher Sequence
+
+Artifact checksums (`#516`) are immutable once a version is published, whereas `latest_version` (`#509`), `deprecated`/`yanked` flags (`#529`), and `eol_cycles` (`#510`) evolve over time:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant W as cmd/parsing-worker
+    participant C as Shared Cache
+    participant D as api.deps.dev
+    participant R as npm / PyPI / Cargo
+    participant E as endoflife.date
+    participant CH as ClickHouse
+    participant Cron as cmd/cve-refresher
+
+    rect rgb(235, 245, 255)
+        Note over W,CH: SBOM Ingest Pass (runs once per uploaded SBOM)
+        W->>C: Check cached horizon, versionbatch & packument
+        W->>D: POST /v3alpha/versionbatch (publishedAt, SLSA/attestations)
+        W->>D: GET /v3/systems/{sys}/packages/{pkg} (latest stable version)
+        W->>R: GET packument (license + deprecated/yanked + SRI/hex digests)
+        W->>W: Verify SBOM hashes against registry digests (#516, immutable)
+        W->>CH: Insert sbom_packages parallel arrays + persist definite cache rows
+    end
+
+    rect rgb(245, 250, 240)
+        Note over CH,Cron: Daily Fleet Refresh Pass (runs alongside daily OSV scan)
+        Cron->>CH: Load distinct fleet PURLs & active products
+        Cron->>D: Refresh latest_version & version_distance (#509)
+        Cron->>R: Refresh mutable deprecated / yanked status (#529)
+        Cron->>E: Sync eol_cycles for products present in fleet (#510)
+        Note right of Cron: Skips immutable hash re-verification (#516)
+        Cron->>CH: Upsert eol_cycles (ReplacingMergeTree) & updated status rows
+    end
+```
+
+### Upstream HTTP Call Reduction (100-Component SBOM, 40 Unique PURLs, 30 Packages, 5 EOL Products)
+
+```mermaid
+xychart-beta
+    title "Upstream HTTP Calls per 100-Component SBOM"
+    x-axis ["Naive Per-Signal Fetch", "Shared Pipeline (Cold Cache)", "Net-New Beyond License Pass", "Shared Pipeline (Warm Cache)"]
+    y-axis "HTTP Requests" 0 --> 260
+    bar [240, 66, 36, 0]
+```
+
+- **Naive per-signal fetch (`~240` calls):** Querying version lag, provenance, deprecation/yank status, checksums, and EOL separately per component without PURL deduplication or `versionbatch`.
+- **Shared pipeline on cold cache (`66` calls):** `1` `deps.dev` `versionbatch` POST (all 40 unique PURLs) + `30` package horizon GETs + `30` registry packument GETs (serving both `#529` and `#516`) + `5` `endoflife.date` product GETs.
+- **Net-new calls inside BOMHort (`36` calls):** Because BOMHort's license resolvers already fetch those `30` registry packuments on a cold cache, piggybacking `#516` and `#529` onto the existing response adds zero extra registry round-trips.
+- **Shared pipeline on warm cache (`0` calls):** Subsequent SBOMs sharing those dependencies resolve entirely from cache within TTL.
+
+---
+
+## 2. Mapping to BOMHort Issues
 
 | BOMHort Issue | Capability | Prototype Package | Key Details Validated |
 |---|---|---|---|
@@ -38,7 +151,7 @@ flowchart LR
 | `#529` | Publication status, cooldown & provenance | [`internal/registry/depsdev.go`](internal/registry/depsdev.go), [`packument.go`](internal/registry/packument.go) | Batch `publishedAt` + cooldown window check, `none \| attested \| slsa` provenance, and npm `deprecated` / PyPI & Cargo `yanked` reasons |
 | `#516` | SBOM checksum verification | [`internal/registry/packument.go`](internal/registry/packument.go), [`internal/sbom`](internal/sbom/loader.go) | Verifies CycloneDX `hashes[]` and SPDX `checksums[]` against registry digests (`verified \| mismatch \| unverifiable \| not_evaluated`), including SRI base64-to-hex decoding |
 
-## Repository Layout
+## 3. Repository Layout
 
 ```text
 .
@@ -59,7 +172,7 @@ flowchart LR
 
 ---
 
-## Quick Start
+## 4. Quick Start
 
 Requires **Go 1.24+**. No external packages or API keys are needed.
 
@@ -81,9 +194,9 @@ go run ./cmd/depintel -sbom testdata/sample-sbom.cdx.json -format json
 
 ---
 
-## Verified Output
+## 5. Verified Output
 
-### 1. Live Upstream Run
+### Live Upstream Run
 
 Executed against `testdata/sample-sbom.cdx.json`, which contains real package coordinates, `lodash@4.17.21`'s genuine upstream SHA-512 digest, an intentionally altered SHA-256 on `requests@2.31.0`, a yanked PyPI release (`cryptography@38.0.2`), a deprecated npm package (`request@2.88.2`), a SLSA-attested release (`sigstore@3.0.0`), a Go pseudo-version, and two container OS packages (`debian-10` and `ubuntu-24.04`):
 
@@ -112,7 +225,7 @@ Summary:
   Enrichment I/O    : 9 deps.dev HTTP calls, 6 registry HTTP calls | cache 0 hits / 29 misses
 ```
 
-### 2. Air-Gapped Run (`-offline` + Local `file://` EOL Mirror)
+### Air-Gapped Run (`-offline` + Local `file://` EOL Mirror)
 
 When external registries cannot be reached, components are never silently counted as `current`, `ok`, or `verified`. Unreachable lookups report `not_evaluated (<reason>)`, while the local `file://` lifecycle mirror continues evaluating distro and framework EOL offline:
 
@@ -127,7 +240,7 @@ libc6             2.28-10+deb10u2         -       unknown                       
 openssl           3.0.13-0ubuntu3.4       -       unknown                       -              -              unverifiable   supported (ubuntu 24.04)
 ```
 
-### 3. Structured JSON Excerpt (`-format json`)
+### Structured JSON Excerpt (`-format json`)
 
 ```json
 {
@@ -150,7 +263,7 @@ openssl           3.0.13-0ubuntu3.4       -       unknown                       
 
 ---
 
-## Real-World Upstream Quirks Surfaced During Testing
+## 6. Real-World Upstream Quirks Surfaced During Testing
 
 Building and running the prototype against live upstream APIs highlighted five concrete details that directly affect the in-tree BOMHort implementation:
 
@@ -167,21 +280,7 @@ Building and running the prototype against live upstream APIs highlighted five c
 
 ---
 
-## Proposed BOMHort Integration Blueprint
-
-### Responsibility Split Across Services
-
-- **`cmd/parsing-worker` (ingest time):**
-  - Piggybacks on the existing registry/deps.dev pass during license resolution so no duplicate packument requests are sent.
-  - Computes `package_hashes` and `package_integrity` once at ingest (published registry artifact digests are immutable).
-  - Evaluates initial `package_latest_versions`, `package_version_distance`, `package_published_at`, `package_version_status`, and `package_provenance`.
-  - Respects operator opt-outs: `SKIP_LATEST_VERSION_RESOLVE=true`, `SKIP_INTEGRITY_CHECK=true`, `SKIP_EOL=true`.
-- **`cmd/cve-refresher` (daily fleet pass):**
-  - Re-evaluates mutable signals (`latest_version`, `version_distance`, `version_status`) across distinct fleet PURLs in the same pass as daily OSV refreshes.
-  - Syncs `eol_cycles` from `EOL_FEED_URL` (default `https://endoflife.date`, or `file://` / internal HTTPS mirror) only for products actually present in `sbom_packages`.
-  - Skips re-verifying immutable artifact checksums.
-
-### Additive ClickHouse Schema Sketch
+## 7. Proposed BOMHort ClickHouse Schema Sketch
 
 ```sql
 -- Additive parallel arrays on sbom_packages (aligned with package_versions / package_license_sources)
@@ -209,7 +308,7 @@ CREATE TABLE IF NOT EXISTS eol_cycles (
 ORDER BY (product, cycle);
 ```
 
-## Prototype Boundaries
+## 8. Prototype Boundaries
 
 To keep this repository small and reviewable, the following items are intentionally left for the in-tree mentorship implementation:
 
