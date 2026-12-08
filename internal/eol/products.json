@@ -1,0 +1,88 @@
+[
+  {
+    "purl_type": "pypi",
+    "name": "django",
+    "product": "django",
+    "source": "version",
+    "cycle_regex": "^v?(\\d+\\.\\d+)"
+  },
+  {
+    "purl_type": "maven",
+    "namespace": "org.springframework.boot",
+    "name": "spring-boot",
+    "product": "spring-boot",
+    "source": "version",
+    "cycle_regex": "^v?(\\d+\\.\\d+)"
+  },
+  {
+    "purl_type": "maven",
+    "namespace": "org.springframework.boot",
+    "name": "spring-boot-starter",
+    "product": "spring-boot",
+    "source": "version",
+    "cycle_regex": "^v?(\\d+\\.\\d+)"
+  },
+  {
+    "purl_type": "golang",
+    "name": "stdlib",
+    "product": "go",
+    "source": "version",
+    "cycle_regex": "^(?:go|v)?(\\d+\\.\\d+)"
+  },
+  {
+    "purl_type": "generic",
+    "name": "python",
+    "product": "python",
+    "source": "version",
+    "cycle_regex": "^v?(\\d+\\.\\d+)"
+  },
+  {
+    "purl_type": "generic",
+    "name": "nodejs",
+    "product": "nodejs",
+    "source": "version",
+    "cycle_regex": "^v?(\\d+)"
+  },
+  {
+    "purl_type": "generic",
+    "name": "openssl",
+    "product": "openssl",
+    "source": "version",
+    "cycle_regex": "^v?(\\d+\\.\\d+(?:\\.\\d+)?)"
+  },
+  {
+    "purl_type": "generic",
+    "name": "postgresql",
+    "product": "postgresql",
+    "source": "version",
+    "cycle_regex": "^v?(\\d+)"
+  },
+  {
+    "purl_type": "generic",
+    "name": "nginx",
+    "product": "nginx",
+    "source": "version",
+    "cycle_regex": "^v?(\\d+\\.\\d+)"
+  },
+  {
+    "purl_type": "deb",
+    "namespace": "debian",
+    "product": "debian",
+    "source": "distro",
+    "cycle_regex": "^(?:debian-)?(\\d+)"
+  },
+  {
+    "purl_type": "deb",
+    "namespace": "ubuntu",
+    "product": "ubuntu",
+    "source": "distro",
+    "cycle_regex": "^(?:ubuntu-)?(\\d+\\.\\d+)"
+  },
+  {
+    "purl_type": "apk",
+    "namespace": "alpine",
+    "product": "alpine-linux",
+    "source": "distro",
+    "cycle_regex": "^(?:alpine-)?v?(\\d+\\.\\d+)"
+  }
+]
